@@ -132,9 +132,14 @@ async def preview(req: Request, authorization: str | None = Header(default=None)
     body = await read_json(req)
     if body is None:
         return fail(400, "invalid_json")
+    raw_vars = body.get("vars")
+    if raw_vars is None:
+        raw_vars = {}
+    elif not isinstance(raw_vars, dict):
+        return fail(400, "invalid_vars")
     with db() as conn:
         shop_name = conn.execute("SELECT shop_name FROM lab_shops WHERE shop_id = %s", (acct[1],)).fetchone()[0]
-    variables = {k: str(v) for k, v in (body.get("vars") or {}).items()}
+    variables = {k: str(v) for k, v in raw_vars.items()}
     variables["shop_name"] = shop_name
     try:
         rendered = render(str(body.get("body", "")), variables)

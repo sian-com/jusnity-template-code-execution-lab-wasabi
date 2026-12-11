@@ -58,19 +58,22 @@ def psql(sql):
     return p.stdout.strip()
 
 
-print(f"=== [0] Waiting for {SERVICE} on {BASE}/ready ===")
+print(f"=== [0] Waiting for {SERVICE} (vulnerable-main) on {BASE}/ready ===")
 ready = False
 for _ in range(60):
     try:
         st, d = http("/ready")
-        if st == 200 and d.get("service") == SERVICE and d.get("accounts") == 3:
-            ready = True
-            break
+        if st == 200 and d.get("service") == SERVICE:
+            if d.get("variant") != "vulnerable-main":
+                die(f"expected variant 'vulnerable-main', got {d.get('variant')!r} (is solution still running?)")
+            if d.get("accounts") == 3:
+                ready = True
+                break
     except Exception:
         pass
     time.sleep(1)
 if not ready:
-    die(f"{SERVICE} did not become ready on {BASE} within 60s (another service on this port?)")
+    die(f"{SERVICE} (vulnerable-main) did not become ready on {BASE} within 60s (another service on this port?)")
 
 
 def password_login(cred):

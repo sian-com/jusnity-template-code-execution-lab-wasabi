@@ -16,6 +16,7 @@ INSERT INTO lab_shops (shop_id, shop_name) VALUES
 -- 管理画面のアカウント。
 --   demo-shop-a.example : メンバーIDが店舗のドメインと同じ文字列で、推測されやすいパスワード
 --   retired-staff-01    : 退職したスタッフのアカウント（active = false。本来は使えないはずのもの）
+--   （演習・検証用の初期データ。3件のレコード・初期パスワード・初期 active 状態は変更・削除せず維持する）
 CREATE TABLE lab_accounts (
     member_id     text PRIMARY KEY,
     shop_id       text NOT NULL REFERENCES lab_shops (shop_id),
