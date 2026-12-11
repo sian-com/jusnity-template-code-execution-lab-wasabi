@@ -1,22 +1,31 @@
-"""架空の EC 店舗管理画面（教材用。main＝脆弱性のある構成）。
+"""架空の EC 店舗管理画面（教材用。solution＝4層を修正した構成）。
 
 このアプリは公表された構造を教材として再現するために自作したもので、
 実在するシステムの中身を写したものではありません。
 """
-import ast
+import base64
+import hashlib
+import hmac
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 
 import psycopg
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
 SERVICE = "jusnity-tpl-exec-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
-
-app = FastAPI(title="lab-shop-admin")
+# cred_enc 層：親鍵は DB の外（環境変数）に置く。DB を丸ごと持ち出しても復号できない。
+MASTER_KEY = os.environ["LAB_MASTER_KEY"].encode("utf-8")
+ENC_PREFIX = "enc:v1:"
+OTP_TTL_MINUTES = 5
+OTP_MAX_ATTEMPTS = 5
 
 
 def db():
@@ -35,11 +44,53 @@ async def read_json(req: Request):
     return body if isinstance(body, dict) else None
 
 
+# ---------------------------------------------------------------- cred_enc 層
+def shop_fernet(shop_id: str) -> Fernet:
+    """親鍵から店舗ごとの鍵を作る（ある店舗の鍵が知られても、ほかの店舗は復号できない）。"""
+    key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=b"lab-shop-credential:" + shop_id.encode("utf-8")
+    ).derive(MASTER_KEY)
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def encrypt_secret(shop_id: str, plain: str) -> str:
+    return ENC_PREFIX + shop_fernet(shop_id).encrypt(plain.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(shop_id: str, stored: str) -> str:
+    if not stored.startswith(ENC_PREFIX):
+        raise ValueError("credential is not encrypted")
+    return shop_fernet(shop_id).decrypt(stored[len(ENC_PREFIX):].encode("ascii")).decode("utf-8")
+
+
+def encrypt_existing_rows():
+    """起動時に、平文のまま残っている行（初期データを含む）を暗号化する。"""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT shop_id, service, secret FROM lab_shop_credentials WHERE secret NOT LIKE %s",
+            (ENC_PREFIX + "%",),
+        ).fetchall()
+        for shop_id, service, secret in rows:
+            conn.execute(
+                "UPDATE lab_shop_credentials SET secret = %s WHERE shop_id = %s AND service = %s",
+                (encrypt_secret(shop_id, secret), shop_id, service),
+            )
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    encrypt_existing_rows()
+    yield
+
+
+app = FastAPI(title="lab-shop-admin", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- inventory 層
 def session_account(authorization):
     """Bearer のセッションから (member_id, shop_id) を返す。
 
-    脆弱性（inventory 層）：アカウントが非稼働（active = false）になっても、
-    発行済みのセッションをそのまま受け付ける。
+    アカウントが非稼働（active = false）になったら、発行済みのセッションも受け付けない。
     """
     if not authorization or not authorization.startswith("Bearer "):
         return None
@@ -47,48 +98,21 @@ def session_account(authorization):
     with db() as conn:
         return conn.execute(
             "SELECT a.member_id, a.shop_id FROM lab_sessions s"
-            " JOIN lab_accounts a ON a.member_id = s.member_id WHERE s.token = %s",
+            " JOIN lab_accounts a ON a.member_id = s.member_id"
+            " WHERE s.token = %s AND a.active",
             (token,),
         ).fetchone()
 
 
-# ---------------------------------------------------------------- テンプレート
+# ---------------------------------------------------------------- template_exec 層
 _PLACEHOLDER = re.compile(r"\{\{\s*([a-z_][a-z0-9_]*)\s*\}\}")
-# 脆弱性（template_exec 層）：テンプレートの中の <?lab 関数(引数) ?> を
-# サーバー側の処理として実行する（PHP を書けるテンプレートに当たる教材用の仕組み）。
-_SERVER_BLOCK = re.compile(r"<\?lab\s+([a-z_]+)\s*\((.*?)\)\s*;?\s*\?>", re.I | re.S)
-
-
-def _fn_env(name):
-    return os.environ.get(name, "")
-
-
-def _fn_read_file(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read(4096)
-
-
-def _fn_write_file(path, content):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return ""
-
-
-SERVER_FUNCS = {"env": _fn_env, "read_file": _fn_read_file, "write_file": _fn_write_file}
-
-
-def _run_server_block(m: re.Match) -> str:
-    fn = SERVER_FUNCS.get(m.group(1).lower())
-    if fn is None:
-        return ""
-    raw = m.group(2).strip()
-    args = ast.literal_eval("(" + raw + ",)") if raw else ()
-    return str(fn(*[str(a) for a in args]))
+# サーバー側の処理を書くためのブロックは受け付けない（大文字・小文字、空白、改行を問わない）。
+_CODE_BLOCK = re.compile(r"<\?|\{%")
 
 
 def render(template: str, variables: dict) -> str:
-    out = _SERVER_BLOCK.sub(_run_server_block, template)
-    return _PLACEHOLDER.sub(lambda m: str(variables.get(m.group(1), "")), out)
+    """式を一切評価せず、{{name}} を許した変数の値に置き換えるだけ。"""
+    return _PLACEHOLDER.sub(lambda m: str(variables.get(m.group(1), "")), template)
 
 
 # ---------------------------------------------------------------- 画面・API
@@ -102,10 +126,14 @@ def ready():
     return {"service": SERVICE, "variant": VARIANT, "accounts": n}
 
 
+def _code_hash(challenge_id: str, code: str) -> str:
+    return hashlib.sha256(f"{challenge_id}:{code}".encode("utf-8")).hexdigest()
+
+
 @app.post("/admin/login")
 async def login(req: Request):
-    """脆弱性（mfa 層）：パスワードが合えば、それだけで管理画面のセッションを返す。
-    脆弱性（inventory 層）：非稼働のアカウントでもログインできる。"""
+    """mfa 層：パスワードが合っても、ここではセッションを出さない。確認コードをメールで送る。
+    inventory 層：非稼働のアカウントは、パスワードが合っても拒否する（コードも送らない）。"""
     body = await read_json(req)
     if body is None:
         return fail(400, "invalid_json")
@@ -113,14 +141,53 @@ async def login(req: Request):
     password = str(body.get("password", ""))
     with db() as conn:
         row = conn.execute(
-            "SELECT member_id FROM lab_accounts"
-            " WHERE member_id = %s AND password_hash = crypt(%s, password_hash)",
+            "SELECT member_id, email FROM lab_accounts"
+            " WHERE member_id = %s AND password_hash = crypt(%s, password_hash) AND active",
             (member_id, password),
         ).fetchone()
         if row is None:
             return fail(401, "invalid_credentials")
-        token = secrets.token_urlsafe(24)
-        conn.execute("INSERT INTO lab_sessions (token, member_id) VALUES (%s, %s)", (token, member_id))
+        challenge_id = secrets.token_urlsafe(18)
+        code = f"{secrets.randbelow(10**6):06d}"
+        conn.execute(
+            "INSERT INTO lab_mfa_challenges (challenge_id, member_id, code_hash, expires_at)"
+            " VALUES (%s, %s, %s, now() + make_interval(mins => %s))",
+            (challenge_id, row[0], _code_hash(challenge_id, code), OTP_TTL_MINUTES),
+        )
+        conn.execute(
+            "INSERT INTO lab_mail_outbox (to_addr, subject, body) VALUES (%s, %s, %s)",
+            (row[1], "ログイン確認コード", f"確認コード: {code}（{OTP_TTL_MINUTES}分間有効）"),
+        )
+    return {"mfa_required": True, "challenge_id": challenge_id}
+
+
+@app.post("/admin/login/verify")
+async def login_verify(req: Request):
+    body = await read_json(req)
+    if body is None:
+        return fail(400, "invalid_json")
+    challenge_id = str(body.get("challenge_id", ""))
+    code = str(body.get("code", ""))
+    with db() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT c.member_id, c.code_hash FROM lab_mfa_challenges c"
+                " JOIN lab_accounts a ON a.member_id = c.member_id"
+                " WHERE c.challenge_id = %s AND NOT c.used AND c.expires_at > now()"
+                " AND c.attempts < %s AND a.active FOR UPDATE OF c",
+                (challenge_id, OTP_MAX_ATTEMPTS),
+            ).fetchone()
+            if row is None:
+                return fail(401, "invalid_code")
+            if not hmac.compare_digest(row[1], _code_hash(challenge_id, code)):
+                conn.execute(
+                    "UPDATE lab_mfa_challenges SET attempts = attempts + 1 WHERE challenge_id = %s",
+                    (challenge_id,),
+                )
+                return fail(401, "invalid_code")
+            conn.execute("UPDATE lab_mfa_challenges SET used = true WHERE challenge_id = %s", (challenge_id,))
+            token = secrets.token_urlsafe(24)
+            conn.execute("INSERT INTO lab_sessions (token, member_id) VALUES (%s, %s)", (token, row[0]))
     return {"session": token}
 
 
@@ -132,15 +199,14 @@ async def preview(req: Request, authorization: str | None = Header(default=None)
     body = await read_json(req)
     if body is None:
         return fail(400, "invalid_json")
+    template = str(body.get("body", ""))
+    if _CODE_BLOCK.search(template):
+        return fail(400, "unsupported_template_syntax")
     with db() as conn:
         shop_name = conn.execute("SELECT shop_name FROM lab_shops WHERE shop_id = %s", (acct[1],)).fetchone()[0]
     variables = {k: str(v) for k, v in (body.get("vars") or {}).items()}
     variables["shop_name"] = shop_name
-    try:
-        rendered = render(str(body.get("body", "")), variables)
-    except Exception:
-        return fail(400, "template_error")
-    return {"rendered": rendered}
+    return {"rendered": render(template, variables)}
 
 
 @app.get("/admin/integrations")
@@ -153,12 +219,18 @@ def list_integrations(authorization: str | None = Header(default=None)):
             "SELECT service, secret FROM lab_shop_credentials WHERE shop_id = %s ORDER BY service",
             (acct[1],),
         ).fetchall()
-    return {"items": [{"service": s, "secret_tail": v[-4:]} for s, v in rows]}
+    items = []
+    for service, stored in rows:
+        try:
+            tail = decrypt_secret(acct[1], stored)[-4:]
+        except Exception:
+            return fail(500, "credential_unreadable")
+        items.append({"service": service, "secret_tail": tail})
+    return {"items": items}
 
 
 @app.post("/admin/integrations")
 async def save_integration(req: Request, authorization: str | None = Header(default=None)):
-    """脆弱性（cred_enc 層）：外部サービスの認証情報を DB にそのまま（平文で）保管する。"""
     acct = session_account(authorization)
     if acct is None:
         return fail(401, "authentication_required")
@@ -173,6 +245,6 @@ async def save_integration(req: Request, authorization: str | None = Header(defa
         conn.execute(
             "INSERT INTO lab_shop_credentials (shop_id, service, secret) VALUES (%s, %s, %s)"
             " ON CONFLICT (shop_id, service) DO UPDATE SET secret = EXCLUDED.secret",
-            (acct[1], service, secret),
+            (acct[1], service, encrypt_secret(acct[1], secret)),
         )
     return {"ok": True}

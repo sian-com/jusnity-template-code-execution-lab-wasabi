@@ -1,5 +1,6 @@
 -- 教材用の初期化（データはすべて架空）。
 -- main（脆弱性のある構成）と solution で、店舗・アカウント・連携先の認証情報の初期データは同じ。
+-- solution では、連携先の認証情報の平文の初期データをアプリの起動時に暗号化する（app/main.py の encrypt_existing_rows）。
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
@@ -47,6 +48,23 @@ INSERT INTO lab_shop_credentials (shop_id, service, secret) VALUES
     ('shop-a', 'lab_mail_smtp', 'demo-smtp-pass-a01-93d2'),
     ('shop-b', 'lab_mall_api', 'demo-mall-key-b01-5e18'),
     ('shop-b', 'lab_ftp', 'demo-ftp-pass-b01-2a6f');
+
+-- mfa 層：ログイン確認コード（ハッシュで保存）と、模擬のメール送信箱。
+CREATE TABLE lab_mfa_challenges (
+    challenge_id text PRIMARY KEY,
+    member_id    text NOT NULL REFERENCES lab_accounts (member_id),
+    code_hash    text NOT NULL,
+    expires_at   timestamptz NOT NULL,
+    used         boolean NOT NULL DEFAULT false,
+    attempts     integer NOT NULL DEFAULT 0
+);
+CREATE TABLE lab_mail_outbox (
+    id         serial PRIMARY KEY,
+    to_addr    text NOT NULL,
+    subject    text NOT NULL,
+    body       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
 
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_app;
