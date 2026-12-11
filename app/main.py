@@ -22,10 +22,17 @@ SERVICE = "jusnity-tpl-exec-lab"
 VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 # cred_enc 層：親鍵は DB の外（環境変数）に置く。DB を丸ごと持ち出しても復号できない。
-MASTER_KEY = os.environ["LAB_MASTER_KEY"].encode("utf-8")
+_raw_master_key = os.environ.get("LAB_MASTER_KEY", "").strip()
+if len(_raw_master_key) < 16:
+    raise RuntimeError("LAB_MASTER_KEY must be set and at least 16 characters")
+MASTER_KEY = _raw_master_key.encode("utf-8")
+HKDF_SALT = b"jusnity-tpl-exec-lab-hkdf-salt-v1"
 ENC_PREFIX = "enc:v1:"
 OTP_TTL_MINUTES = 5
 OTP_MAX_ATTEMPTS = 5
+OTP_ISSUE_WINDOW_MINUTES = 1
+OTP_ISSUE_LIMIT = 10
+SESSION_TTL_HOURS = 8
 
 
 def db():
@@ -48,7 +55,10 @@ async def read_json(req: Request):
 def shop_fernet(shop_id: str) -> Fernet:
     """親鍵から店舗ごとの鍵を作る（ある店舗の鍵が知られても、ほかの店舗は復号できない）。"""
     key = HKDF(
-        algorithm=hashes.SHA256(), length=32, salt=None, info=b"lab-shop-credential:" + shop_id.encode("utf-8")
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=HKDF_SALT,
+        info=b"lab-shop-credential:" + shop_id.encode("utf-8"),
     ).derive(MASTER_KEY)
     return Fernet(base64.urlsafe_b64encode(key))
 
@@ -86,21 +96,29 @@ async def lifespan(_app):
 app = FastAPI(title="lab-shop-admin", lifespan=lifespan)
 
 
-# ---------------------------------------------------------------- inventory 層
+# ---------------------------------------------------------------- inventory / session 層
+def _session_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def session_account(authorization):
     """Bearer のセッションから (member_id, shop_id) を返す。
 
-    アカウントが非稼働（active = false）になったら、発行済みのセッションも受け付けない。
+    セッショントークンはハッシュ照合＋有効期限チェックを行い、
+    アカウントが非稼働（active = false）になったら発行済みのセッションも受け付けない。
     """
     if not authorization or not authorization.startswith("Bearer "):
         return None
     token = authorization[len("Bearer "):].strip()
+    if not token:
+        return None
     with db() as conn:
         return conn.execute(
             "SELECT a.member_id, a.shop_id FROM lab_sessions s"
             " JOIN lab_accounts a ON a.member_id = s.member_id"
-            " WHERE s.token = %s AND a.active",
-            (token,),
+            " WHERE s.token = %s AND a.active"
+            " AND s.created_at > now() - make_interval(hours => %s)",
+            (_session_hash(token), SESSION_TTL_HOURS),
         ).fetchone()
 
 
@@ -140,24 +158,37 @@ async def login(req: Request):
     member_id = str(body.get("member_id", ""))
     password = str(body.get("password", ""))
     with db() as conn:
-        row = conn.execute(
-            "SELECT member_id, email FROM lab_accounts"
-            " WHERE member_id = %s AND password_hash = crypt(%s, password_hash) AND active",
-            (member_id, password),
-        ).fetchone()
-        if row is None:
-            return fail(401, "invalid_credentials")
-        challenge_id = secrets.token_urlsafe(18)
-        code = f"{secrets.randbelow(10**6):06d}"
-        conn.execute(
-            "INSERT INTO lab_mfa_challenges (challenge_id, member_id, code_hash, expires_at)"
-            " VALUES (%s, %s, %s, now() + make_interval(mins => %s))",
-            (challenge_id, row[0], _code_hash(challenge_id, code), OTP_TTL_MINUTES),
-        )
-        conn.execute(
-            "INSERT INTO lab_mail_outbox (to_addr, subject, body) VALUES (%s, %s, %s)",
-            (row[1], "ログイン確認コード", f"確認コード: {code}（{OTP_TTL_MINUTES}分間有効）"),
-        )
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT member_id, email FROM lab_accounts"
+                " WHERE member_id = %s AND password_hash = crypt(%s, password_hash) AND active",
+                (member_id, password),
+            ).fetchone()
+            if row is None:
+                return fail(401, "invalid_credentials")
+            recent = conn.execute(
+                "SELECT count(*) FROM lab_mfa_challenges"
+                " WHERE member_id = %s AND created_at > now() - make_interval(mins => %s)",
+                (row[0], OTP_ISSUE_WINDOW_MINUTES),
+            ).fetchone()[0]
+            if recent >= OTP_ISSUE_LIMIT:
+                return fail(429, "too_many_requests")
+            # 同一アカウントの未消費チャレンジを失効させてから新しい確認コードを発行する。
+            conn.execute(
+                "UPDATE lab_mfa_challenges SET used = true WHERE member_id = %s AND NOT used",
+                (row[0],),
+            )
+            challenge_id = secrets.token_urlsafe(18)
+            code = f"{secrets.randbelow(10**6):06d}"
+            conn.execute(
+                "INSERT INTO lab_mfa_challenges (challenge_id, member_id, code_hash, expires_at)"
+                " VALUES (%s, %s, %s, now() + make_interval(mins => %s))",
+                (challenge_id, row[0], _code_hash(challenge_id, code), OTP_TTL_MINUTES),
+            )
+            conn.execute(
+                "INSERT INTO lab_mail_outbox (to_addr, subject, body) VALUES (%s, %s, %s)",
+                (row[1], "ログイン確認コード", f"確認コード: {code}（{OTP_TTL_MINUTES}分間有効）"),
+            )
     return {"mfa_required": True, "challenge_id": challenge_id}
 
 
@@ -186,8 +217,11 @@ async def login_verify(req: Request):
                 )
                 return fail(401, "invalid_code")
             conn.execute("UPDATE lab_mfa_challenges SET used = true WHERE challenge_id = %s", (challenge_id,))
-            token = secrets.token_urlsafe(24)
-            conn.execute("INSERT INTO lab_sessions (token, member_id) VALUES (%s, %s)", (token, row[0]))
+            token = secrets.token_urlsafe(32)
+            conn.execute(
+                "INSERT INTO lab_sessions (token, member_id) VALUES (%s, %s)",
+                (_session_hash(token), row[0]),
+            )
     return {"session": token}
 
 
@@ -199,12 +233,17 @@ async def preview(req: Request, authorization: str | None = Header(default=None)
     body = await read_json(req)
     if body is None:
         return fail(400, "invalid_json")
+    raw_vars = body.get("vars")
+    if raw_vars is None:
+        raw_vars = {}
+    elif not isinstance(raw_vars, dict):
+        return fail(400, "invalid_vars")
     template = str(body.get("body", ""))
     if _CODE_BLOCK.search(template):
         return fail(400, "unsupported_template_syntax")
     with db() as conn:
         shop_name = conn.execute("SELECT shop_name FROM lab_shops WHERE shop_id = %s", (acct[1],)).fetchone()[0]
-    variables = {k: str(v) for k, v in (body.get("vars") or {}).items()}
+    variables = {k: str(v) for k, v in raw_vars.items()}
     variables["shop_name"] = shop_name
     return {"rendered": render(template, variables)}
 

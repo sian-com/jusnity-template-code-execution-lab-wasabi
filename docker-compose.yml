@@ -23,6 +23,13 @@ services:
       LAB_SERVER_PROOF: lab-server-side-proof-demo
       # 認証情報を暗号化する親鍵（教材用の固定値）。DB には置かない。実運用では鍵管理サービス等で管理する。
       LAB_MASTER_KEY: lab-master-key-demo-only-change-me
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
         condition: service_healthy
